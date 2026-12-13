@@ -1,0 +1,183 @@
+% Technical approach, clean and readable 6.4212 formulation. Included from report.tex.
+\section{Technical Approach}
+\label{sec:method}
+
+To help an autonomous robot agent solve long-horizon dishwasher loading without hand-coding a rigid task script, we organize the system into four modular parts behind shared $\mathrm{SE}(3)$ interfaces: the task and physics environment (\S\ref{sec:problem}), category-level grasping (\S\ref{sec:grasps}), collision-aware motion planning (\S\ref{sec:planner}), and five lightweight physical checkers that assist the agent before it moves (\S\ref{sec:factors}).
+
+\subsection{Task Setup and Simulation Environment}
+\label{sec:problem}
+
+Our benchmark runs in MuJoCo~\cite{todorov2012mujoco} with a 7-DoF Franka FR3 arm and parallel-jaw hand~\cite{fr3}, a table, a half-size wire dishwasher rack with four cells, and rigid tableware (mugs, bowls, and plates; Fig.~\ref{fig:scene}). Planners receive observed point clouds rather than ground-truth meshes. On the full five-dish benchmark---two held-out ShapeNet mugs, two bowls, and one plate---dishes start on the table in a seeded random permutation with small pose jitter. After execution and settling, every dish must pass three criteria:
+\begin{enumerate}
+\item \emph{Placed}: supported by the rack (not the table or a gripper finger);
+\item \emph{Stable}: moves less than $1$\,cm and $10^\circ$ during a follow-up stability check;
+\item \emph{In band}: mugs rest upside down (opening tilt $\theta\ge140^\circ$), bowls lean face down ($\theta\in[95^\circ,135^\circ]$), and plates stand roughly upright ($\theta\in[60^\circ,120^\circ]$).
+\end{enumerate}
+An episode succeeds only if all five dishes pass all three checks simultaneously.
+
+\textbf{Tight geometry and the rigid-inversion limit.} The wire rack has four narrow cells ($43.5\times16.5$\,cm each) separated by vertical tines, with a rim bar along the far side and an open front facing the robot. Placing five dishes into four cells guarantees that at least two dishes must share a cell.
+
+In addition, simple kinematic geometry sets a hard limit on rigid inversion. With the Franka hand horizontal at grasp height, clearing the table at pickup requires about $7$\,cm below the grasp point, and clearing the rack base after a $180^\circ$ flip requires about $4.5$\,cm above it. Any single rigid grasp therefore requires an object taller than roughly $12.5$\,cm to invert completely without regrasping. Mugs exceed this height when pinched low on the handle, whereas $9$\,cm bowls and $3$\,cm plates cannot be fully inverted in one grasp and must instead lean stably against the rack wires.
+
+\textbf{Shared interfaces and grasp--placement coupling.} We freeze coordinate frames, SI units, and three shared data structures across all modules: a \emph{grasp} (gripper pose $T_{\mathrm{obj},\mathrm{tcp}}$ in the object frame, opening width, and approach axis), a \emph{placement} (target world pose $T^{\mathrm{world}}_i$ and cell index), and a \emph{motion result} (joint trajectory, gripper commands, status, and failure reason). The rigid grasp transform creates the central $\mathrm{SE}(3)$ coupling of the task:
+\begin{equation}
+T^{\mathrm{world}}_{\mathrm{tcp}} = T^{\mathrm{world}}_i\,T_{\mathrm{obj},\mathrm{tcp}}.
+\label{eq:coupling}
+\end{equation}
+Any grasp selected on the table directly fixes where the gripper palm, fingers, and wrist land between the rack tines at release. The environment also exposes segmented and RGB-D point clouds, forbidden-contact queries distinguishing intended contacts (fingers on the held dish, dishes on the rack) from collisions, and exact state save/restore.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.49\linewidth]{figures/v3_initial_front.png}\hfill
+\includegraphics[width=0.49\linewidth]{figures/v3_arranged_front.png}
+\caption{The five-dish dishwasher loading benchmark. Left: two held-out ShapeNet mugs, two bowls, and one plate staged on the table. Right: a valid settled target arrangement inside the four-cell wire rack, with both mugs inverted and both bowls and the plate leaning against the rack.}
+\label{fig:scene}
+\end{figure}
+
+\subsection{Object Recognition and Grasp Generation}
+\label{sec:grasps}
+
+For recognition-enabled grasping, we classify separated upright objects
+as mugs or bowls using geometric features from calibrated RGB-D
+observations. We extract foreground points by subtracting an empty-scene
+depth reference, remove the known table plane, and fuse the camera
+clouds in world coordinates. Connected components on a $4$\,mm
+top-down occupancy grid separate individual objects. For each component,
+we estimate height from the $99$th percentile of point heights and fit
+a circle to the upper rim to estimate its center and radius. We then
+measure three features: rim radius divided by object height, the
+progression of median radial distance across five height bands, and
+localized protrusions beyond the estimated body wall.
+
+A protrusion is treated as handle evidence when it appears in multiple
+height bands and its points concentrate in a consistent horizontal
+direction. Handle evidence identifies mugs, while a sufficiently wide
+profile with outward radial growth, or a well-observed nearly constant
+radius, identifies bowls. Ambiguous components remain unknown.
+Mug yaw is estimated from the handle direction, while circular bowls
+use a fixed yaw; both assume upright support on the known table plane.
+The predicted category selects the mug or bowl demonstration set.
+In camera mode, LNDF uses the reconstructed cloud and estimated pose;
+in simulator-recognition mode, classification still uses camera data,
+while LNDF receives the simulator cloud and pose.
+
+For mugs, we use frozen pretrained LNDF~\cite{lndf}, conditioned on
+23 human demonstrations of handle grasps. Each demonstration specifies
+an object cloud and a gripper pose, with 1,000 query points fixed in
+the gripper frame. We express the observations in object coordinates
+and apply a common scale to object clouds, gripper translations, and
+query offsets to fit the network's spatial domain. Grasp poses are
+optimized to match the target's query-point descriptors to an individual
+demonstration, using a mixture of demonstration-initialized and random
+starts.
+
+For the full-task experiments, these predictions are supplemented with
+scripted handle pinches at heights of $8.5$, $10$, and $11.5$\,cm.
+The mug grasp family includes horizontal approaches and selected
+$10^\circ$ pitched variants to improve clearance during inverted
+placement. Bowls and plates use scripted rim-pinch families chosen
+for their intended leaning orientations. Candidates exceeding the
+allowed upward approach component at release are rejected, using
+thresholds of $0.2$, $0.55$, and $0.7$ for mugs, plates, and bowls,
+respectively. Candidates without pickup or release IK solutions
+are also discarded. The remaining grasps are ranked by
+\begin{equation}
+\mathrm{cost}(g)
+=
+-s_0(g)
++
+\sum_{k\in\{\mathrm{pick},\mathrm{rel}\}}
+\left(
+0.05\,\|q_k-q_{\mathrm{home}}\|_2
++
+3\,|\mathcal{H}_k|
+\right).
+\label{eq:grasp_cost}
+\end{equation}
+Here, $s_0(g)$ expresses the preference for a grasp before evaluating
+the arm configurations at pickup and release. It is computed differently
+for LNDF and scripted candidates. For LNDF, we transform the 1,000
+gripper query points by the candidate pose and evaluate their descriptors
+on the target object. We compute the mean absolute descriptor difference
+from each demonstration and retain the smallest difference, denoted
+$L_{\mathrm{desc}}(g)$. The initial score is
+$-L_{\mathrm{desc}}(g)$, so closer agreement with a demonstrated grasp
+receives a higher score.
+
+Scripted candidates instead receive manually specified scores based
+on their geometry. For example, a scripted mug handle pinch starts
+with $0.5-2h$, where $h$ is its height in meters. The mug grasp family
+then subtracts another $2h$ from both LNDF and scripted candidates
+to favor lower pinches, and subtracts $0.05$ from added pitched
+variants. Thus, before pickup and release penalties, an LNDF mug
+candidate has score
+\[
+s_0(g)=-L_{\mathrm{desc}}(g)-2h-0.05I_{\mathrm{pitch}},
+\]
+where $I_{\mathrm{pitch}}$ is one for an added pitched variant and
+zero otherwise. Scripted rim candidates use analogous preferences
+for pinch location, insertion depth, and approach angle.
+These scores and the subsequent posture and violation penalties
+form a heuristic ranking; they are not calibrated grasp-success
+probabilities.
+
+For each endpoint $k\in\{\mathrm{pick},\mathrm{rel}\}$,
+$q_k\in\mathbb{R}^7$ is the arm configuration returned by IK, and
+$q_{\mathrm{home}}$ is the fixed home configuration. The Euclidean
+distance $\|q_k-q_{\mathrm{home}}\|_2$, computed from joint angles
+in radians, penalizes endpoint postures far from home.
+$\mathcal{H}_k$ contains distinct forbidden-contact pairs and
+joint-limit or hand-clearance violations. The coefficients $0.05$
+and $3$ are manually chosen weights. Lower total cost is preferred.
+
+A final ranking prioritizes released-hand containment within a nominal
+rack cell, and up to four candidates per dish are retained.
+
+\subsection{Collision-Aware Motion Planning}
+\label{sec:planner}
+
+\textbf{Pick-and-place primitive.} Given a grasp and a target placement, the motion planner resolves IK for pickup, approach, lift, release, and hover via damped least squares with a null-space pull toward the home configuration:
+\begin{align}
+\dot q&=J^\top(JJ^\top+10^{-3}I)^{-1}e+0.02\,N(q_{\mathrm{home}}-q),\nonumber\\
+q&\leftarrow\mathrm{clip}(q+0.8\,\dot q),
+\label{eq:ik}
+\end{align}
+using random restarts and a joint-limit safety margin. Free-space approach and transport motions are planned in 7-DoF joint space with RRT-Connect~\cite{kuffner2000rrt}, carrying the held dish rigidly attached to the hand via~(\ref{eq:coupling}) and checking collisions against the table, rack, and all other dishes. Short contact-adjacent descents and retreats use chained Cartesian IK steps that reject sudden joint-branch jumps.
+
+\textbf{Key motion improvements for tight racks.} Early five-dish tests exposed three recurring motion failures that we resolved across all planners: (1)~re-seeding release IK when the nominal home-seeded posture collides with the rack; (2)~replacing vertical-only release descents with a multi-direction descent ladder (vertical, along the grasp approach axis, along the tine plane, slight lateral offsets, and a narrow joint-space RRT); and (3)~tightening open-hand release clearance, lowering plate release drop height to prevent tipping, and densifying mug transport waypoints to reduce in-hand handle slip.
+
+\textbf{Execution feedback and TAMP baselines.} For fixed-slot RGB-D perception tests, we also built a closed-loop execution coordinator that checks grip hold after lifting and replans from the measured in-hand pose. On the full multi-dish rearrangement tasks, we benchmark against an external GPU-accelerated open-loop task-and-motion planner, cuTAMP~\cite{cutamp}, paired both with cuRobo~\cite{curobo} and with our own RRT-Connect planner.
+
+\subsection{Five Lightweight Physical Checkers}
+\label{sec:factors}
+
+To specify placements cleanly, a target can be given either as an arbitrary $4\times4$ world pose $T^{\mathrm{world}}_i$ or as a cell index, in-cell offset, and leaning tilt. Each dish kind has a contact-consistent default mode: mugs stand inverted on the base wires with the handle toward the open front, bowls lean face down against the far rim bar, and plates lean vertically against a tine row, with contact heights determined automatically from the rack wire geometry.
+
+Before the robot commits to an expensive motion plan, our five small checkers (Table~\ref{tab:checker_list}) let the agent screen candidate placements in milliseconds without moving the arm. Every checker follows one simple convention: it returns a score $e$ calibrated so that $\sigma(e)=P(\text{violated})$---negative means satisfied, zero is on the boundary, and positive means violated.
+
+\begin{table}[t]
+\caption{The five lightweight checkers provided to assist the robot agent. All share one violation-score convention (negative $=$ satisfied) and run in milliseconds without moving the robot.}
+\label{tab:checker_list}
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Checker & Type & Physical Question Answered \\
+\midrule
+Cell containment & Analytic & Does the dish fit inside the rack cell wires? \\
+Pairwise clearance & Analytic & Do two dishes stay safely apart? \\
+Hand clearance & Analytic & Does the open gripper clear wires \& dishes? \\
+Reachability & Analytic & Is collision-free release IK feasible? \\
+Orientation & Analytic+MLP & Is tilt valid and stable after settling? \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{itemize}
+\item \textbf{Cell containment:} Checks the dish's observed surface points against the rack cell boundaries only where wire actually exists (below the rim bar and tine tips), allowing mug handles to overhang the open front toward the robot.
+\item \textbf{Pairwise clearance:} Represents each dish by a filled \emph{envelope} signed-distance field (SDF) covering both its surface shell and enclosed cavity---important because an inverted bowl blocks the space inside it---and measures the worst pairwise penetration with a small safety margin for post-release drift.
+\item \textbf{Released-hand clearance:} Maps a simple point model of the open FR3 gripper into the rack via~(\ref{eq:coupling}) and checks it against the tine rows, far rim bar, and every other dish's envelope SDF at its current pose.
+\item \textbf{Collision-aware reachability:} Solves multi-seed release IK at the target hand pose and checks exact MuJoCo contacts against the arm, table, rack, and live dishes, as well as joint-limit and hand-body clearance, returning specific colliding link pairs whenever a pose is blocked. To study the role of obstacle awareness in learned kinematics, we also trained a compact neural reachability classifier (a 3-layer MLP with Fourier pose features) on $10^5$ poses both without obstacle checks (v1) and with full MuJoCo self, table, and rack collision checks (v2; Table~\ref{tab:checkers}).
+\item \textbf{Orientation and settle prediction:} Because leaning dishes often sag or tip once released, we train a small 3-layer MLP on 2,456 single-dish MuJoCo settle rollouts across cells and tilts to predict the final resting angle and probability of falling. The orientation checker combines this learned settle risk with a sag-compensated planning tilt band and an upward-approach guard via a smooth probabilistic OR so a satisfied term never hides a violated one.
+\end{itemize}

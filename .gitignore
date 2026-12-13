@@ -1,0 +1,33 @@
+__pycache__/
+*.pyc
+*.egg-info/
+MUJOCO_LOG.TXT
+
+# External assets fetched via scripts/fetch_assets.sh
+third_party/mujoco_menagerie/
+third_party/ndf_objects/
+dish_arrange/assets/objects/mug_*/
+dish_arrange/assets/scenes/
+
+# Generated experiment outputs & media
+out/
+outputs/
+*.mp4
+*.gif
+*.png
+!docs/figures/*.png
+!report/figures/*.png
+
+# LNDF local runtime (see LNDF/README.md)
+LNDF/.venv/
+LNDF/lndf_robot/
+LNDF/weights/
+LNDF/outputs/
+
+# LaTeX build byproducts
+report/*.aux
+report/*.bbl
+report/*.blg
+report/*.log
+report/*.out
+report/*.synctex.gz

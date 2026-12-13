@@ -1,0 +1,5 @@
+# Kirill authorized publishing grasp demonstrations for team use.
+# Continue excluding previews and other generated files.
+*
+!.gitignore
+!grasp_demo_*.npz

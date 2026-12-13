@@ -1,0 +1,9 @@
+lndf_robot/
+.venv/
+demonstrations/*
+!demonstrations/grasp_demo_*.npz
+weights/
+outputs/
+*.pth
+installed-requirements.txt
+upstream-commit.txt

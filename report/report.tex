@@ -1,0 +1,295 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+\begin{document}
+
+\title{Assisting Long-Horizon Robot Agents with Small Manipulation Components:\\
+A Case Study in Robotic Dishwasher Loading}
+
+\author{\IEEEauthorblockN{Kirill Kim}
+\IEEEauthorblockA{MIT, 6.4212 Robotic Manipulation\\ kirill11@mit.edu}
+\and
+\IEEEauthorblockN{Junxuan Shen}
+\IEEEauthorblockA{MIT, 6.4212 Robotic Manipulation}
+\and
+\IEEEauthorblockN{Debojoti Das Soumya}
+\IEEEauthorblockA{MIT, 6.4212 Robotic Manipulation}}
+
+\maketitle
+
+\begin{abstract}
+Autonomous robot agents powered by large language models can already reason through many long-horizon manipulation tasks. However, when a task involves tight geometries, coupled physical constraints, and contact-rich placement, raw agents often struggle---requiring many failed trials, consuming large amounts of compute, or achieving low end-to-end success. Here we study robotic dishwasher loading---grasping unfamiliar mugs, bowls, and plates from a table and packing them stably into a crowded wire rack---as a demanding testbed of hard geometries and multi-step planning. Rather than replacing the agent with a rigid hand-coded pipeline, we develop a set of small, reusable manipulation components: category-level grasp transfer, collision-aware motion planning, and five lightweight geometric, kinematic, and settling checkers that let the robot agent verify candidate placements in milliseconds before moving. Across ten seeded five-dish scenes in simulation---five standard scenes and five unseen varied-shape scenes featuring ten held-out ShapeNet mugs and randomized bowl and plate dimensions---assisting the robot agent with these small checkers raises full-task 5/5 success from 4/10 (40\%) to 7/10 (70\%) (doubling success from 2/5 to 4/5 on the standard suite and improving 2/5 to 3/5 on unseen shapes), cuts total pick-and-place planning attempts in half (from 427 to 208; median 41 to 18.5), lifts planning hit rate from 38\% to 58\%, lowers median token usage by 11\% (23\% on the standard suite), and succeeds where an open-loop GPU task-and-motion planning baseline completes 0/5 episodes. These results show that equipping general-purpose robot agents with small, calibrated physical checkers provides a simple and effective path toward reliable long-horizon manipulation.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/method_overview.png}
+\caption{System overview. A closed-loop LLM robot agent observes the initial table scene and calls three modular manipulation skills---category-level LNDF grasping, five millisecond physical constraint checkers (cell fit, pairwise clearance, released-hand clearance, collision-aware reachability, and a learned settling predictor), and 7-DoF RRT-Connect motion planning---before executing each pick-and-place in MuJoCo and adapting from the settled state until all five dishes pass.}
+\label{fig:overview}
+\end{figure*}
+
+General-purpose robot agents powered by large language models (LLMs) have recently shown an impressive ability to plan over long horizons, interpret error messages, and recover from unexpected execution failures. Yet in real physical manipulation, high-level reasoning alone is rarely enough. When objects must fit into narrow spaces with tight clearances, raw robot agents frequently struggle: they guess colliding poses, choose grasps that leave the arm in an unreachable posture at release, or place objects in orientations that tip over as soon as the fingers open. Even when a raw agent eventually succeeds through trial and error, it often burns through dozens of failed motion-planning attempts, large token budgets, and long wall-clock times---or fails to finish at all.
+
+We choose \emph{robotic dishwasher loading} as our focal task because it concentrates these geometric and planning difficulties into a single everyday workspace. First, tableware varies across unseen shapes: a new mug has a different handle, diameter, and wall thickness. Second, the goal is relational and contact-rich rather than a single target pose: mugs must stand upside down inside a rack cell, bowls must lean face down against the far rim bar without hitting neighbors or the releasing hand, and plates must stand upright between thin wire tines. Third, decisions across levels of the manipulation stack are tightly coupled in $\mathrm{SE}(3)$. A grasp chosen on the table fixes where the gripper lands between the rack wires at release; a leaning angle that looks good geometrically can sag or tip after release; and the order of placement determines which dishes still on the table block future pickups.
+
+Our core idea is simple (Fig.~\ref{fig:overview}): instead of building either a brittle open-loop planner or a blind trial-and-error agent, we develop \emph{small, modular manipulation components} and give them to the robot agent as assistive tools. On the execution side, we build category-level grasp transfer and collision-aware 7-DoF motion planning behind frozen $\mathrm{SE}(3)$ contracts. On the verification side, we build five lightweight, calibrated checkers---cell containment, pairwise signed-distance clearance, released-hand clearance, collision-aware reachability, and a small learned post-release settle predictor---that answer physical ``what-if'' questions in milliseconds without moving the robot. The agent stays in charge of high-level sequencing, closed-loop recovery, and pose refinement, while the small checkers keep its spatial proposals physically grounded.
+
+We evaluate this approach on ten crowded five-dish scenes in MuJoCo (five standard scenes plus five unseen varied-shape scenes with ten distinct held-out ShapeNet mugs and varied bowl and plate sizes), comparing a raw robot agent against the exact same agent assisted by our five checkers as well as against an open-loop GPU task-and-motion planning baseline. While open-loop planning completes 0/5 episodes due to compounding contact and settling drift, closed-loop agentic control breaks through to full 5/5 executions, and assisting the agent with our lightweight checkers lifts combined 10-scene success from 4/10 (40\%) to 7/10 (70\%) while cutting total motion-planning attempts in half (427 to 208).
+
+Section~\ref{sec:related} reviews closely related work in grasp transfer, task-and-motion planning, and tool-assisted robot agents. Section~\ref{sec:method} presents our modular manipulation components and five small checkers. Section~\ref{sec:results} reports module validations, learned checker accuracy, open-loop baselines, and our paired raw-versus-assisted agent study. Section~\ref{sec:discussion} discusses lessons learned and next steps, and Sections~\ref{sec:contrib}--\ref{sec:ai} summarize contributions and AI usage.
+
+\section{Related Work}
+\label{sec:related}
+
+\textbf{Category-level grasp transfer.} Generic 6-DoF grasp detectors such as AnyGrasp~\cite{anygrasp} predict stable antipodal grasps from point clouds without demonstrations, but they do not capture downstream placement intent: lifting a mug by its rim makes it impossible to release upside down between rack tines, whereas a low handle pinch preserves top and bottom clearance. Neural Descriptor Fields (NDF)~\cite{ndf} instead match $\mathrm{SE}(3)$-equivariant occupancy features to transfer demonstrated grasps to unseen shapes; Relational NDF~\cite{rndf} extends this to object pairs, and Local NDF (LNDF)~\cite{lndf} conditions on local neighborhoods so partial views and varied geometries transfer reliably. We use frozen pretrained LNDF as our grasp proposer, adding bounding-radius size normalization (so a mug-trained model transfers to cups, bowls, and plates), handle levelling for $180^\circ$ flips, and downstream IK/hand-clearance ranking.
+
+\textbf{Task and motion planning.} Integrated task and motion planning (TAMP)~\cite{garrett2021tamp} couples discrete choices (which cell, grasp, and order) with continuous geometric and kinematic feasibility. Recent GPU-accelerated frameworks such as cuTAMP~\cite{cutamp} and cuRobo~\cite{curobo} parallelize continuous optimization and collision-free trajectory generation on GPUs. We benchmark directly against cuTAMP+cuRobo and cuTAMP paired with our own 7-DoF RRT-Connect~\cite{kuffner2000rrt} planner in MuJoCo~\cite{todorov2012mujoco} with the Menagerie Franka FR3~\cite{fr3}. Unlike purely geometric TAMP solvers, our system explicitly models post-release rigid-body settling through a compact neural predictor trained on MuJoCo rollouts.
+
+\textbf{Agentic and tool-grounded robot control.} Language models have been applied to manipulation via affordance scoring (SayCan~\cite{saycan}), programmatic policy generation (Code as Policies~\cite{codeaspolicies}), keypoint constraint optimization (ReKep~\cite{rekep}), and interactive tool-using agents that inspect observations and invoke motion primitives. A recurring weakness of raw language agents in constrained 3D manipulation is spatial hallucination: they reason well about task order and failure feedback, yet repeatedly guess colliding poses or unreachable wrist orientations. Our controlled experiment directly tests whether giving the agent small, calibrated geometric, kinematic, and settling checkers closes that gap.
+
+\input{method}
+
+\section{Results}
+\label{sec:results}
+
+All results are seeded and reproducible from scripts and saved logs in the repository. We evaluate (1)~our individual perception, grasping, and motion modules, (2)~our grasp stress test under noise and clutter, (3)~our two lightweight learned physical checkers, (4)~open-loop TAMP baselines (cuTAMP), and (5)~our controlled comparison between a raw robot agent and a checker-assisted agent across standard and unseen-shape five-dish benchmarks.
+
+\subsection{Module-Level Validation}
+\label{sec:res_modules}
+
+\textbf{Grasp transfer to unseen designs.} Conditioned on 39 rim-pinch demonstrations across 13 training designs from our 24-design procedural utensil catalog, size-normalized LNDF transfers grasps to 11 unseen test designs and lifts cleanly in \textbf{22/22} test poses. Removing bounding-radius normalization causes the mug-trained network to fail on cups, bowls, and plates. On held-out ShapeNet mugs, 23 human handle demonstrations transfer reliably to unseen handles; however, during the $180^\circ$ inversion roll, levelled LNDF handle grasps slip $\approx13^\circ$ under gravity versus $0.5^\circ$ for our scripted low handle pinch, so the low pinch ranks first in full-task execution.
+
+\textbf{Closed-loop execution on three-dish RGB-D scenes.} Across 30 held-out three-dish scenes (one unseen mug/cup, bowl, and plate observed through simulated RGB-D cameras with fixed rack slots), our closed-loop coordinator placed \textbf{85/90} dishes ($94.4\%$), compared with \textbf{78/90} ($86.7\%$) for the exact same grasps, planner, and budget run open loop. The $+7.7\%$ gain comes directly from post-lift hold verification and replanning from the measured in-hand pose.
+
+\textbf{Inversion floor and leaning physics.} An earlier cup-inversion study placed two tall cups face down and an upright bowl in \textbf{8/8} seeded episodes (median 8 planning attempts; worst 27 attempts / 12\,min) and established the $12.5$\,cm rigid-inversion height floor (\S\ref{sec:problem}). Isolated leaning sweeps confirmed that bowls leaning against the far rim bar settle face down inside $[95^\circ,135^\circ]$ in \textbf{9/9} trials when planned at $115^\circ$--$123^\circ$ (versus \textbf{0/3} when leaning sideways against tines), while plates achieved \textbf{0/12} face-down rests (tipping past their $\approx99^\circ$ balance point onto the neighboring tine row near $159^\circ$), justifying the vertical $[60^\circ,120^\circ]$ plate band.
+
+\subsection{Grasp Stress Test}
+\label{sec:res_grasp}
+
+\textbf{Protocol.} Clean upright dishes are easy for every grasp method, so we built a stress test of the conditions a real rack-loading robot sees. Each trial is a single-dish pick-and-lift on one of the 11 unseen TEST designs (or 8 held-out ShapeNet mugs), observed through the simulated depth cameras. A method proposes up to six rim-pinch candidates; unplannable ones are skipped, and a trial succeeds if the \emph{first executed} grasp lifts the dish 4\,cm between both fingers (a failed real grasp can knock the dish over, so later retries do not count). We compare three methods on the \emph{same} trials (same dish, pose, and noise draw): (i)~a classical \emph{rim heuristic} baseline that takes the top 5\,mm of the observed cloud, fits a circle to the rim, and pinches the wall; (ii)~size-normalized LNDF; and (iii)~LNDF with our observation-based \emph{refinement} (conditional denoising of the cloud, centring the pinch on the observed wall, and a finger-sweep clearance check against neighbouring points). Because trials are paired, we use exact McNemar tests on discordant pairs with Holm correction across conditions.
+
+\begin{table}[t]
+\caption{Grasp stress test: first executed grasp lifts the dish. Same trials for every method. W:L = trials where ours succeeds and the heuristic fails : the reverse. Ours = LNDF + refinement. $^\star$: Holm-corrected McNemar $p<0.05$.}
+\label{tab:grasp}
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Condition & Heuristic & LNDF & Ours & W:L \\
+\midrule
+Depth noise 6\,mm          & 1/33  & 21/33 & \textbf{31/33} & 30:0$^\star$ \\
+Propped on bowl    & 5/24  & 13/24 & \textbf{15/24} & 10:0$^\star$ \\
+Depth noise 4\,mm          & 25/33 & 25/33 & \textbf{30/33} & 6:1 \\
+Leaning in bowl         & 17/42 & \textbf{23/42} & 22/42 & 7:2 \\
+ShapeNet mugs              & 21/24 & \textbf{24/24} & \textbf{24/24} & 3:0 \\
+Crowded    & \textbf{30/33} & 29/33 & 29/33 & 0:1 \\
+One camera                 & \textbf{33/33} & \textbf{33/33} & 31/33 & 0:2 \\
+\midrule
+\textbf{Pooled (222)}           & 132 (59\%) & 168 (76\%) & \textbf{182 (82\%)} & \textbf{56:6}$^\star$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Findings.} Table~\ref{tab:grasp} gives three results. First, \textbf{under stress, our LNDF beats the heuristic}: pooled over 222 trials it lifts the dish on the first grasp 82\% of the time versus 59\% (56:6 discordant pairs, $p<0.001$). The result still holds when whole dish designs, not trials, are resampled ($+23$ points, 95\% CI [12, 31]), and when any single condition is left out. On upright, stacked, and crowded scenes all three methods reach 95--100\%, so the gain comes from the hard conditions. Second, \textbf{depth noise is where the heuristic breaks}: its 5\,mm rim band fills with noise spikes, and at 6\,mm noise it lifts 1/33 dishes against 31/33 for ours. Third, \textbf{the refinement is what carries LNDF through heavy noise}. In a separate sweep with a fresh noise draw per trial, which the refinement thresholds were never tuned on, refinement wins 30:0 over plain LNDF for noise $\geq4$\,mm. It does not help on leaning dishes or with one camera. Tilted dishes stay hard for every method (leaning 22/42, propped 15/24), mostly because no candidate can be planned around the host bowl. Knocked-over dishes fail for all methods (0/18), because a rim pinch on a lying dish is not reachable without regrasping.
+
+\textbf{Size normalization.} LNDF sees a fixed-size region on a fixed grid, so a dish larger or smaller than the demonstrations does not match them, and most optimized grasps end off the surface. Rescaling every demonstration and target cloud to one bounding radius fixes this. On 24 held-out ShapeNet mugs, it raises usable grasps per mug from 1.7 to 4.8 (Wilcoxon $p<0.001$).
+
+\subsection{Lightweight Learned Physical Checkers}
+\label{sec:res_checkers}
+
+Table~\ref{tab:checkers} summarizes held-out accuracy for our two compact learned checkers: the post-release settle predictor and our neural reachability classifier study (collision-blind v1 versus collision-aware v2).
+
+\begin{table}[t]
+\caption{Held-out accuracy of our lightweight learned physical checkers. Adding MuJoCo obstacle checks in collision-aware reachability (v2) improves accuracy and closes arm--rack collision blind spots.}
+\label{tab:checkers}
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}llcc@{}}
+\toprule
+Learned Checker & Variant / Subset & Metric & Score \\
+\midrule
+Settle predictor & Settled tilt (2,456 rollouts) & MAE & $2.4^\circ$ \\
+Settle predictor & Fall / unstable flag          & AUC & 0.987 \\
+\midrule
+Reach classifier & v1 IK-only (collision-blind)  & AUC & 0.971 \\
+Reach classifier & v2 Collision-aware (all 10k)  & AUC / Acc & 0.9822 / 92.8\% \\
+Reach classifier & v2 Near-horizontal subset     & AUC / Acc & 0.9800 / 92.6\% \\
+Reach classifier & v2 Near-vertical-down subset  & AUC / Acc & 0.9807 / 93.0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Two practical lessons stand out. First, the settle predictor achieves \textbf{$2.4^\circ$ MAE} on final tilt and \textbf{0.987 AUC} on fall detection, capturing subtle cell-specific physics: bowls settle inside their band only when planned around $107^\circ$--$122^\circ$ and slide toward $90^\circ$ next to edge rims, while plates stay upright at $85^\circ$--$95^\circ$ and bridge onto the next tine row above $100^\circ$. Second, our reachability study showed that high offline accuracy on IK-only labels (v1, $0.971$ AUC) still permits over 50 arm--rack and self-collision failures in crowded five-dish planning because static obstacles are absent from the labels. Adding exact MuJoCo collision checks in v2 lifts held-out accuracy to \textbf{0.9822 AUC} ($92.8\%$ accuracy; $0.9800$ on tight near-horizontal release poses). Inside the agentic benchmark below, we deploy exact collision-aware IK alongside the learned settle predictor so reach queries have zero approximation error.
+
+\subsection{Open-Loop TAMP Baselines (cuTAMP)}
+\label{sec:res_tamp}
+
+Table~\ref{tab:tamp} reports open-loop whole-task results for our external TAMP baseline (cuTAMP paired with GPU cuRobo and with our RRT-Connect planner) over seeds $0$--$4$.
+
+\begin{table}[t]
+\caption{Open-loop external TAMP baselines across five seeds. \emph{Comp.}: complete multi-dish plan found; \emph{Placed}: resting on rack; \emph{In-band}: placed, stable, and within band; \emph{Succ.}: full episode success.}
+\label{tab:tamp}
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}llcccc@{}}
+\toprule
+Scene & Baseline Method & Comp. & Placed & In-band & Succ. \\
+\midrule
+2 Mugs   & cuTAMP + our RRT planner & 2/5 & 5/10  & 4/10 & 1/5 \\
+2 Mugs   & cuTAMP + cuRobo (H200)   & 4/5 & 8/10  & 4/10 & 1/5 \\
+\midrule
+5 Dishes & cuTAMP + our RRT planner & 0/5 & 1/25  & 1/25 & 0/5 \\
+5 Dishes & cuTAMP + cuRobo (H200)   & 1/5 & 10/25 & 6/25 & 0/5 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+On two mugs, cuTAMP+cuRobo finds complete plans quickly on an H200 GPU (38--67\,s per seed, 4/5 complete plans, 8/10 placed), yet half of the placed mugs settle outside their orientation band (4/10 in-band, 1/5 full episodes). On the five-dish scene, cuTAMP+RRT places only 1/25 dishes and cuTAMP+cuRobo reaches 10/25 placed and 6/25 in-band (\textbf{0/5} full episodes; its best run on seed~3 placed all five dishes with 4/5 in-band, failing only when one bowl slid to $90^\circ$). As Fig.~\ref{fig:final} illustrates, open-loop plans cannot recover once dynamic settling or table blockers deviate from the offline kinematic rollout.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/full_seed4_final.png}
+\caption{Partial open-loop five-dish execution (seed~4): both bowls were rim-pinched, rolled, and leaned face down against the tines before open-loop execution stalled on a blocked mug pickup.}
+\label{fig:final}
+\end{figure}
+
+\subsection{Raw Agent vs.\ Checker-Assisted Agent (Five Dishes)}
+\label{sec:res_agentic}
+
+\textbf{Controlled protocol.} To isolate the benefit of our five small checkers, a single isolated service process owns the MuJoCo simulator, seeded resets, ranked grasps (\S\ref{sec:grasps}), and motion planner (\S\ref{sec:planner}). The robot agent (Gemini~4~Neon) runs in a sandboxed workspace with zero access to repository source code or simulator internals, talking to the service via tool calls and a thin Python client for local pose sweeps. We evaluate two strictly matched arms over seeds $0$--$4$ with a cap of $60$ model calls per session, stopping immediately on the first 5/5 judge acceptance:
+\begin{itemize}
+\item \textbf{Raw agent:} base tools only---scene observation (object poses, facings, supports, rack cells, optional point clouds), grasp candidates (with pickup-IK status and table blockers), pick-and-place execution (cell coordinates or arbitrary $4\times4$ poses), settle, judge, reset, and done.
+\item \textbf{Assisted agent:} identical prompt, grasps, planner, and judge, plus our five zero-motion checkers (\S\ref{sec:factors}).
+\end{itemize}
+All 10 sessions ran cleanly to either 5/5 judge acceptance or the 60-call limit (Table~\ref{tab:agentic}).
+
+\begin{table}[t]
+\caption{Complete paired five-seed comparison on the five-dish benchmark (Gemini~4~Neon, cap 60 model calls). \emph{Calls}: model calls to 5/5 accept; \emph{PP}: pick-and-place attempts; \emph{Exec}: planned \& executed (hit rate); \emph{Q}: checker queries.}
+\label{tab:agentic}
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Arm & Seed & 5/5 & Calls & PP & Exec (Hit\%) & Q \\
+\midrule
+Raw agent & 0 & No & $>60$ & 41 & 19 (46\%) & 0 \\
+Raw agent & 1 & No & $>60$ & 58 & 15 (26\%) & 0 \\
+Raw agent & 2 & \textbf{Yes} & \textbf{43} & 57 & 11 (19\%) & 0 \\
+Raw agent & 3 & \textbf{Yes} & \textbf{44} & 22 & 14 (64\%) & 0 \\
+Raw agent & 4 & No & $>60$ & 47 & 22 (47\%) & 0 \\
+\midrule
+\textbf{Raw total/med.} & 0--4 & \textbf{2/5} & $>60$ & 47 & 36\% tot. & 0 \\
+\midrule
+Assisted agent & 0 & No & $>60$ & 38 & 7 (18\%) & 6,476 \\
+Assisted agent & 1 & \textbf{Yes} & \textbf{52} & \textbf{17} & 14 (\textbf{82\%}) & 5,208 \\
+Assisted agent & 2 & \textbf{Yes} & 59 & \textbf{20} & 16 (\textbf{80\%}) & 5,866 \\
+Assisted agent & 3 & \textbf{Yes} & 52 & \textbf{21} & 16 (\textbf{76\%}) & 5,680 \\
+Assisted agent & 4 & \textbf{Yes} & \textbf{34} & \textbf{14} & 8 (\textbf{57\%}) & 1,711 \\
+\midrule
+\textbf{Assisted total/med.} & 0--4 & \textbf{4/5} & \textbf{52} & \textbf{20} & \textbf{55\%} tot. & 5,680 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.49\linewidth]{figures/agentic_5of5_front.png}\hfill
+\includegraphics[width=0.49\linewidth]{figures/agentic_5of5_rack_cam.png}
+\caption{Full 5/5 judge-accepted execution on the five-dish benchmark (seed~2, 12,869 control steps; front and rack views). Every dish rests stably inside its acceptance band: mugs at $160.1^\circ$ and $180.0^\circ$ down, bowls at $106.8^\circ$ and $104.1^\circ$ down, and plate at $71.1^\circ$ upright.}
+\label{fig:agentic5}
+\end{figure}
+
+Four clear findings emerge from Table~\ref{tab:agentic} and Fig.~\ref{fig:agentic5}:
+\begin{enumerate}
+\item \textbf{Closed-loop agentic control breaks the open-loop ceiling.} Both agent arms achieve full 5/5 judge-accepted five-dish executions where open-loop cuTAMP+cuRobo reached 0/5. When a bowl sags $12^\circ$--$18^\circ$ upon release or a plate tips, the agent reads the live pose, adjusts the target tilt or $4\times4$ pose, and retries without discarding earlier placements.
+\item \textbf{Small checkers double full-task success.} Assisting the agent with our five lightweight checkers raises 5/5 success from \textbf{2/5 (40\%)} to \textbf{4/5 (80\%)}, lowers median model calls to success from $>60$ to \textbf{52} ($[34,>60]$), and reduces median token usage by \textbf{23\%} ($5.93\text{M}\to4.59\text{M}$). Every seed solved by the raw agent (seeds~2 and~3) is also solved with checkers, plus seeds~1 and~4 where the raw agent exhausted all 60 calls.
+\item \textbf{More than $2\times$ fewer motion-planning trials.} Across all five seeds, total pick-and-place attempts drop from \textbf{225 to 110} (median \textbf{47 to 20}, a $2.35\times$ reduction). On seed~1, the raw agent burned 58 planning attempts at a \textbf{26\%} hit rate and failed, whereas the assisted agent solved seed~1 in 17 attempts at an \textbf{82\%} hit rate by screening 5,208 candidate poses in milliseconds before invoking RRT-Connect. Across its four winning seeds, the assisted agent sustains a \textbf{75\%} planning hit rate (peaking at 82\% on seed~1 and 80\% on seed~2 vs.\ 19\% raw).
+\item \textbf{Script setup versus physical execution cost.} On seeds~2 and~3 where the raw agent succeeds, it uses slightly fewer API turns (43--44 vs.\ 52--59) because the assisted agent spends upfront turns writing Python search scripts over the five checkers. On harder layouts (seeds~1 and~4) and in physical robot/planner cost, however, pre-screening placements with small checkers clearly wins.
+\end{enumerate}
+
+\textbf{Generalization to unseen dish shapes.} To verify that these gains are not tied to the fixed five-dish asset set, we ran a second paired five-seed suite (seeds $0$--$4$, same 60-call cap) in which every seed loads two distinct held-out ShapeNet mugs (10 unseen mugs total, disjoint from the standard suite) along with per-seed varied bowl radii/heights and plate radii/rim thicknesses, keeping the exact same checkers and settle predictor unchanged (Table~\ref{tab:shapes}). Across the unseen-shape suite, the assisted agent raises 5/5 success from \textbf{2/5 (40\%)} to \textbf{3/5 (60\%)}, cuts median pick-and-place attempts nearly threefold from \textbf{41 to 14} ($2.93\times$ fewer; total 202 to 98), and boosts execution hit rate from \textbf{41\% to 61\%} (reaching 77\%--86\% on three of five seeds). Combining all 10 paired scenes (50 dishes per arm), our five small checkers lift full-task success from \textbf{4/10 (40\%)} to \textbf{7/10 (70\%)}, halve total planning attempts (\textbf{427 to 208}; median \textbf{41.0 to 18.5}), raise overall hit rate by $+20$ points (\textbf{38\% to 58\%}), and cut median token usage by \textbf{11\%} ($5.57\text{M}\to4.94\text{M}$).
+
+\begin{table}[t]
+\caption{Unseen varied-shape generalization (5 seeds: 10 held-out ShapeNet mugs + varied bowl/plate dimensions) and combined 10-seed summary (standard + unseen shapes, 60-call cap).}
+\label{tab:shapes}
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Suite & Arm & 5/5 & Med.\ Calls & Med.\ PP & Hit\% (Tot.) & Med.\ Tok. \\
+\midrule
+Unseen shapes & Raw agent      & 2/5 & $>60$ & 41.0 & 41\% (82/202) & 5.22M \\
+Unseen shapes & Assisted agent & \textbf{3/5} & \textbf{52.0} & \textbf{14.0} & \textbf{61\%} (60/98) & \textbf{5.12M} \\
+\midrule
+Combined (10) & Raw agent      & 4/10 & $>60$ & 41.0 & 38\% (163/427) & 5.57M \\
+Combined (10) & Assisted agent & \textbf{7/10} & \textbf{52.0} & \textbf{18.5} & \textbf{58\%} (121/208) & \textbf{4.94M} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Discussion and Next Steps}
+\label{sec:discussion}
+
+\textbf{Why small components help robot agents.} Asking a language model to judge millimeter wire clearances, 7-DoF arm collisions, and post-release leaning physics directly in text is slow and error-prone. Packaging those physical checks into five small, calibrated tools lets the agent do what it excels at---sequencing dishes, interpreting failure feedback, and writing short Python sweeps---while delegating spatial verification to fast, exact geometry and physics. Among the five checkers, encoding the $\mathrm{SE}(3)$ grasp--placement coupling~(\ref{eq:coupling}) inside released-hand clearance and collision-aware reachability drove the largest drop in failed RRT-Connect calls.
+
+\textbf{Offline accuracy versus real-scene reliability.} Our reachability classifier study underscores a key manipulation lesson: an IK-only model with $0.971$ held-out AUC still causes dozens of arm--rack collisions when deployed in a crowded rack because static obstacles are missing from its labels. Adding exact collision checks closed that gap immediately.
+
+\textbf{Why seed~0 remained unsolved.} Both arms hit the 60-call cap on seed~0, where the random table layout places mugs tightly behind bowls and triggers repeated approach collisions (only 18\% planning hit rate for the assisted agent). Even with good single-step checkers, an agent can spend too many turns tweaking one stubborn cell assignment instead of backtracking globally on placement order.
+
+\textbf{Next steps.} Four focused extensions will strengthen the system further:
+\begin{enumerate}
+\item \emph{Checker ablations:} Run leave-one-out ablations across the five checkers to measure which individual component contributes most, and compare direct tool calls against Python-scripted sweeps.
+\item \emph{Broader evaluation:} Scale beyond 10 seeds to 20+ seeds across varied rack geometries and object counts, and add a closed-loop replanning TAMP baseline alongside cuTAMP.
+\item \emph{Camera perception in the full five-dish loop:} Replace ground-truth simulator poses in the agent's observation call with the RGB-D point-cloud perception pipeline already validated on our 30-scene three-dish benchmark (85/90 placed).
+\item \emph{Physical robot deployment:} Transfer the size-normalized LNDF grasp pipeline and checker-assisted placement loop to a real Franka FR3 with an overhead RGB-D camera.
+\end{enumerate}
+
+\section{Contributions and Course Connections}
+\label{sec:contrib}
+
+\textbf{Kirill Kim (grasping and perception).} Built the demonstration collection tooling (detached-gripper collection, full-arm replay, gradual gripper commands); collected 23 human handle demonstrations on NDF mugs and generated bowl demonstrations; integrated pretrained LNDF behind the shared grasp contract in both simulator and RGB-D camera modes with size normalization; implemented geometric mug/bowl classification from RGB-D point clouds using radius-to-height ratios, radial profiles across height, and handle protrusions to select category-specific demonstration sets; implemented lift-and-hold grasp validation and manual-LNDF variants used in grasp stress tests.
+
+\textbf{Debojoti Das Soumya (motion planning, grasp evaluation, and coordination).} Implemented Franka FR3 joint control, damped least-squares IK, and 7-DoF RRT-Connect with carried-object collision checks; built the pick-and-place primitive with structured failure reasons; built the closed-loop coordinator with fallback ladder and open-loop baseline; recorded 39 lift-validated rim-pinch demonstrations and extended size-normalized LNDF to cups, bowls, and plates, with the observation-based refinement for noisy clouds; implemented the classical rim-heuristic grasp baseline; designed and ran the grasp stress test and its statistical analysis; created the 24-design procedural utensil catalog and ran the 30-scene held-out RGB-D evaluation; built hard-rack benchmark scenes, greedy/joint selectors, metrics, and trajectory-prior baselines; served as integration lead.
+
+\textbf{Junxuan Shen (simulation, constraint checkers, and agentic evaluation).} Built the shared MuJoCo dishwasher environment, frozen week-one contracts, rack scenes, seeded resets, and observation API; analyzed the $12.5$\,cm rigid-inversion floor and leaning contact modes; built the five calibrated geometric, kinematic, and physical checkers and trained the settle predictor and collision-aware reachability classifier; implemented the release-descent and IK-reseeding planner fixes and cuTAMP+cuRobo baseline integration; designed and ran the isolated benchmark comparing raw versus checker-assisted robot agents across standard and unseen-shape suites; produced episode recordings and drafted this report.
+
+\textbf{Research overlap and 6.4212 connections.} This project has \textbf{no overlap} with other classes or external research projects; all simulation scenes, frozen $\mathrm{SE}(3)$ contracts, grasp-transfer wrappers, motion planners, modular checkers, learned settle/reach MLPs, and experiments were built specifically for MIT 6.4212. Open-source packages (pretrained LNDF, MuJoCo Menagerie FR3, and cuTAMP/cuRobo as an external baseline) are used solely as credited dependencies. Every part of the system directly applies MIT 6.4212 course material: $\mathrm{SE}(3)$ frames and grasp--placement coupling~(\ref{eq:coupling}), RGB-D and point-cloud perception, antipodal grasp synthesis and contact slip, damped-LS IK with null-space projection and collision-aware reachability, configuration-space RRT-Connect with carried objects, MuJoCo contact and settling physics, and closed-loop task-and-motion control.
+
+\section{Use of AI}
+\label{sec:ai}
+
+Per the 6.4212 AI policy, we disclose two distinct uses of AI systems. First, team members used AI coding assistants under human direction and code review: Claude Code and Antigravity CLI (Gemini~4~Neon) for simulation infrastructure, checker implementation, debugging, and report editing; Codex for the grasping pipeline; and Cursor/Grok alongside hand-written code for motion-planning evaluation scripts. Every reported number, table entry, and figure comes directly from deterministic repository scripts and saved JSON/NPZ outputs. Second, Gemini~4~Neon served explicitly as the \emph{evaluated robot agent} in Section~\ref{sec:res_agentic} inside an isolated sandbox with zero access to repository code. All reused open-source models and libraries (LNDF, MuJoCo Menagerie FR3, cuTAMP/cuRobo) are credited above and in the repository.
+
+\begin{thebibliography}{00}
+\bibitem{ndf} A.~Simeonov, Y.~Du, A.~Tagliasacchi, J.~B. Tenenbaum, A.~Rodriguez, P.~Agrawal, and V.~Sitzmann, ``Neural descriptor fields: SE(3)-equivariant object representations for manipulation,'' in \emph{Proc. IEEE Int. Conf. Robotics and Automation (ICRA)}, 2022.
+\bibitem{rndf} A.~Simeonov, Y.~Du, Y.-C. Lin, A.~Rodriguez Garcia, L.~P. Kaelbling, T.~Lozano-P\'erez, and P.~Agrawal, ``SE(3)-equivariant relational rearrangement with neural descriptor fields,'' in \emph{Conf. on Robot Learning (CoRL)}, 2022.
+\bibitem{lndf} E.~Chun, Y.~Du, A.~Simeonov, T.~Lozano-P\'erez, and L.~P. Kaelbling, ``Local neural descriptor fields: Locally conditioned object representations for manipulation,'' in \emph{Proc. IEEE Int. Conf. Robotics and Automation (ICRA)}, 2023.
+\bibitem{garrett2021tamp} C.~R. Garrett, R.~Chitnis, R.~Holladay, B.~Kim, T.~Silver, L.~P. Kaelbling, and T.~Lozano-P\'erez, ``Integrated task and motion planning,'' \emph{Annual Review of Control, Robotics, and Autonomous Systems}, vol.~4, 2021.
+\bibitem{cutamp} W.~Shen, C.~Garrett, N.~Kumar, A.~Goyal, T.~Hermans, L.~P. Kaelbling, T.~Lozano-P\'erez, and F.~Ramos, ``Differentiable GPU-parallelized task and motion planning,'' in \emph{Proc. Robotics: Science and Systems (RSS)}, 2025.
+\bibitem{curobo} B.~Sundaralingam, S.~K.~S. Hari, A.~Fishman, C.~Garrett, K.~Van~Wyk, V.~Blukis, A.~Millane, H.~Oleynikova, A.~Handa, F.~Ramos, N.~Ratliff, and D.~Fox, ``cuRobo: Parallelized collision-free robot motion generation,'' in \emph{Proc. IEEE Int. Conf. Robotics and Automation (ICRA)}, 2023.
+\bibitem{kuffner2000rrt} J.~J. Kuffner and S.~M. LaValle, ``RRT-Connect: An efficient approach to single-query path planning,'' in \emph{Proc. IEEE Int. Conf. Robotics and Automation (ICRA)}, 2000.
+\bibitem{todorov2012mujoco} E.~Todorov, T.~Erez, and Y.~Tassa, ``MuJoCo: A physics engine for model-based control,'' in \emph{Proc. IEEE/RSJ Int. Conf. Intelligent Robots and Systems (IROS)}, 2012.
+\bibitem{fr3} Google DeepMind, ``MuJoCo Menagerie: Franka FR3 model,'' \url{https://github.com/google-deepmind/mujoco_menagerie}.
+\bibitem{anygrasp} H.-S. Fang, C.~Wang, H.~Fang, M.~Gou, J.~Liu, H.~Yan, W.~Liu, Y.~Xie, and C.~Lu, ``AnyGrasp: Robust and efficient grasp perception in spatial and temporal domains,'' \emph{IEEE Trans. Robotics}, 2023.
+\bibitem{saycan} M.~Ahn \emph{et al.}, ``Do as I can, not as I say: Grounding language in robotic affordances,'' in \emph{Conf. on Robot Learning (CoRL)}, 2022.
+\bibitem{codeaspolicies} J.~Liang, W.~Huang, F.~Xia, P.~Xu, K.~Hausman, B.~Ichter, P.~Florence, and A.~Zeng, ``Code as policies: Language model programs for embodied control,'' in \emph{Proc. IEEE Int. Conf. Robotics and Automation (ICRA)}, 2023.
+\bibitem{rekep} W.~Huang, C.~Wang, Y.~Li, R.~Zhang, and L.~Fei-Fei, ``ReKep: Spatio-temporal reasoning of relational keypoint constraints for robotic manipulation,'' in \emph{Conf. on Robot Learning (CoRL)}, 2024.
+\end{thebibliography}
+
+\end{document}
